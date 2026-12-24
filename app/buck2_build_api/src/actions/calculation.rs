@@ -80,6 +80,7 @@ use crate::actions::execute::action_executor::HasActionExecutor;
 use crate::actions::graph_recorder::DirectProducers;
 use crate::actions::graph_recorder::HasGraphRecorder;
 use crate::actions::impls::run_action_knobs::HasRunActionKnobs;
+use crate::actions::volatile::depend_on_volatile_epoch;
 use crate::artifact_groups::ArtifactGroup;
 use crate::artifact_groups::ArtifactGroupValues;
 use crate::artifact_groups::calculation::ensure_artifact_group_staged;
@@ -124,6 +125,10 @@ async fn build_action_no_redirect(
     action: Arc<RegisteredAction>,
     rule_type: Option<&RuleType>,
 ) -> buck2_error::Result<ActionOutputs> {
+    if action.is_volatile() {
+        depend_on_volatile_epoch(ctx).await?;
+    }
+
     let inputs = action.inputs()?;
     let waiting_data = WaitingData::new();
 

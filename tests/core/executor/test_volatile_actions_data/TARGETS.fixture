@@ -1,0 +1,14 @@
+load(":defs.bzl", "copy", "nested_build", "probe")
+
+probe(name = "probe")
+probe(name = "probe_with_dep_file", dep_file = True)
+probe(name = "probe_until_connection_closes", port = read_config("test", "port"))
+
+copy(name = "copy", src = ":probe")
+copy(name = "copy_of_probe_with_dep_file", src = ":probe_with_dep_file")
+
+nested_build(
+    name = "nested",
+    src = ":probe",
+    buck2_path = read_config("test", "buck2_path"),
+)

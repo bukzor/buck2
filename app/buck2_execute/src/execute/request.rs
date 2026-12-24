@@ -387,6 +387,9 @@ pub struct CommandExecutionRequest {
     /// Whether to treat this action as a cache miss everywhere: buck2's remote lookups skip it and
     /// the remote execution service is told not to serve it from its own cache.
     induced_cache_miss: bool,
+    /// Whether to tell the remote execution service not to cache the result, nor to answer this
+    /// request with another's execution of the same action.
+    do_not_cache: bool,
     required_local_resources: BuckFixedSortedSet<LocalResourceState>,
     /// Persistent worker to use for execution
     worker: Option<WorkerSpec>,
@@ -450,6 +453,7 @@ impl CommandExecutionRequest {
             force_full_hybrid_if_capable: false,
             disable_miniperf: false,
             induced_cache_miss: false,
+            do_not_cache: false,
             required_local_resources: BuckFixedSortedSet::new(),
             worker: None,
             unique_input_inodes: false,
@@ -662,6 +666,15 @@ impl CommandExecutionRequest {
 
     pub fn induced_cache_miss(&self) -> bool {
         self.induced_cache_miss
+    }
+
+    pub fn with_do_not_cache(mut self, do_not_cache: bool) -> Self {
+        self.do_not_cache = do_not_cache;
+        self
+    }
+
+    pub fn do_not_cache(&self) -> bool {
+        self.do_not_cache
     }
 
     pub fn with_required_local_resources(

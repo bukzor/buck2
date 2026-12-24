@@ -103,6 +103,7 @@ pub mod graph_recorder;
 pub mod impls;
 pub mod query;
 pub mod registry;
+pub mod volatile;
 
 /// Represents an unregistered 'Action' that will be registered into the 'Actions' module.
 /// The 'UnregisteredAction' is not executable until it is registered, upon which it becomes an
@@ -238,6 +239,11 @@ pub trait Action: PagableTagged + Allocative + Debug + Send + Sync + 'static {
 
     fn is_expected_eligible_for_dedupe(&self) -> Option<bool> {
         None
+    }
+
+    /// Whether the action runs again on every command, even if its inputs are unchanged.
+    fn is_volatile(&self) -> bool {
+        false
     }
 
     // TODO this probably wants more data for execution, like printing a short_name and the target

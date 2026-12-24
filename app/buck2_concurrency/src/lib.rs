@@ -240,7 +240,7 @@ enum CoordinatorMessage {
     AcquireUpdate {
         command: CommandId,
         attempt: UpdateAttemptId,
-        response: oneshot::Sender<buck2_error::Result<BranchId>>,
+        response: oneshot::Sender<buck2_error::Result<UpdateLane>>,
     },
     MoveToBranch {
         command: CommandId,
@@ -360,6 +360,14 @@ struct PendingUpdate {
     attempt: UpdateAttemptId,
     conflict_on_arrival: Option<Version>,
     dice_was_draining: BoxFuture<'static, bool>,
+}
+
+/// What a command that holds the update lane is to update.
+struct UpdateLane {
+    branch: BranchId,
+    /// Whether any command was running when the lane was granted. No other can start until the
+    /// lane is released.
+    others_running: bool,
 }
 
 struct UpdatedTransaction {
@@ -977,12 +985,12 @@ impl AdmissionCoordinator {
             .await
     }
 
-    /// Waits for the update lane, and returns the branch the command's update is to run on.
+    /// Waits for the update lane, which the command's update runs in.
     async fn acquire_update(
         &self,
         command: CommandId,
         attempt: UpdateAttemptId,
-    ) -> buck2_error::Result<BranchId> {
+    ) -> buck2_error::Result<UpdateLane> {
         self.request(|response| CoordinatorMessage::AcquireUpdate {
             command,
             attempt,
@@ -1097,7 +1105,7 @@ struct AdmissionCoordinatorTask {
 struct UpdateWaiter {
     command: CommandId,
     attempt: UpdateAttemptId,
-    response: oneshot::Sender<buck2_error::Result<BranchId>>,
+    response: oneshot::Sender<buck2_error::Result<UpdateLane>>,
 }
 
 impl AdmissionCoordinatorTask {
@@ -1299,7 +1307,7 @@ impl AdmissionCoordinatorTask {
         &mut self,
         command: CommandId,
         attempt: UpdateAttemptId,
-        response: oneshot::Sender<buck2_error::Result<BranchId>>,
+        response: oneshot::Sender<buck2_error::Result<UpdateLane>>,
     ) {
         if let Err(error) = self.data.ensure_update_attempt_current(command, attempt) {
             let _ignored = response.send(Err(error));
@@ -1342,7 +1350,11 @@ impl AdmissionCoordinatorTask {
             }
 
             self.update_in_flight = Some((waiter.command, waiter.attempt));
-            if waiter.response.send(Ok(self.branch)).is_ok() {
+            let lane = UpdateLane {
+                branch: self.branch,
+                others_running: !self.data.has_no_active_commands(),
+            };
+            if waiter.response.send(Ok(lane)).is_ok() {
                 return;
             }
             self.update_in_flight = None;
@@ -1483,10 +1495,14 @@ pub trait CommandEvents: Dupe + Send + Sync + 'static {
 pub trait DiceUpdater: Send + Sync {
     /// Records the command's changes on `ctx` and reports the file watcher's sync outcome. After
     /// a fresh instance the handler moves to a fresh branch.
+    ///
+    /// `others_running` is whether any other command is running. This one can only join them if it
+    /// leaves the state as they have it.
     async fn update(
         &self,
         mut ctx: DiceTransactionUpdater,
         early_timings: &mut EarlyCommandTimingBuilder,
+        others_running: bool,
     ) -> buck2_error::Result<(DiceTransactionUpdater, UserComputationData, SyncOutcome)>;
 }
 
@@ -1791,14 +1807,19 @@ impl ConcurrencyHandler {
     ) -> buck2_error::Result<UpdatedTransaction> {
         // `enter` holds the command lease across this call. Any error or cancellation releases
         // the command, and `release_command` also releases an update lane owned by that command.
-        let branch = self
+        let UpdateLane {
+            branch,
+            others_running,
+        } = self
             .coordinator
             .acquire_update(pending.command, pending.attempt)
             .await?;
         let dice_was_draining = pending.dice_was_draining.await;
 
         let updater = self.dice.updater(branch);
-        let (mut updater, user_data, outcome) = updates.update(updater, early_timings).await?;
+        let (mut updater, user_data, outcome) = updates
+            .update(updater, early_timings, others_running)
+            .await?;
         if outcome == SyncOutcome::FreshInstance {
             self.start_over(pending.command, pending.attempt, &mut updater, branch)
                 .await?;
@@ -2505,6 +2526,7 @@ mod tests {
             &self,
             _ctx: DiceTransactionUpdater,
             _early_timings: &mut EarlyCommandTimingBuilder,
+            _others_running: bool,
         ) -> buck2_error::Result<(DiceTransactionUpdater, UserComputationData, SyncOutcome)>
         {
             Err(internal_error!("updater failed"))
@@ -2521,6 +2543,7 @@ mod tests {
             &self,
             _ctx: DiceTransactionUpdater,
             _early_timings: &mut EarlyCommandTimingBuilder,
+            _others_running: bool,
         ) -> buck2_error::Result<(DiceTransactionUpdater, UserComputationData, SyncOutcome)>
         {
             self.entered.wait().await;
@@ -2570,6 +2593,7 @@ mod tests {
             &self,
             ctx: DiceTransactionUpdater,
             _early_timings: &mut EarlyCommandTimingBuilder,
+            _others_running: bool,
         ) -> buck2_error::Result<(DiceTransactionUpdater, UserComputationData, SyncOutcome)>
         {
             Ok((ctx, Default::default(), SyncOutcome::Incremental))
@@ -2584,6 +2608,7 @@ mod tests {
             &self,
             mut ctx: DiceTransactionUpdater,
             _early_timings: &mut EarlyCommandTimingBuilder,
+            _others_running: bool,
         ) -> buck2_error::Result<(DiceTransactionUpdater, UserComputationData, SyncOutcome)>
         {
             ctx.changed_to(vec![(K, ())])?;
@@ -6446,6 +6471,7 @@ mod tests {
                 &self,
                 ctx: DiceTransactionUpdater,
                 _early_timings: &mut EarlyCommandTimingBuilder,
+                _others_running: bool,
             ) -> buck2_error::Result<(DiceTransactionUpdater, UserComputationData, SyncOutcome)>
             {
                 self.on_enter.store(true, Ordering::Relaxed);
@@ -7185,6 +7211,7 @@ mod tests {
                 &self,
                 ctx: DiceTransactionUpdater,
                 early_timings: &mut EarlyCommandTimingBuilder,
+                _others_running: bool,
             ) -> buck2_error::Result<(DiceTransactionUpdater, UserComputationData, SyncOutcome)>
             {
                 // Simulate file watcher sync taking 50ms
@@ -7280,6 +7307,7 @@ mod tests {
                 &self,
                 mut ctx: DiceTransactionUpdater,
                 early_timings: &mut EarlyCommandTimingBuilder,
+                _others_running: bool,
             ) -> buck2_error::Result<(DiceTransactionUpdater, UserComputationData, SyncOutcome)>
             {
                 // First call changes state, second call doesn't
@@ -7337,6 +7365,51 @@ mod tests {
         Ok(())
     }
 
+    /// Changes the state unless another command is running, as a volatile action makes a command do.
+    struct ChangesWhenAlone;
+
+    #[async_trait]
+    impl DiceUpdater for ChangesWhenAlone {
+        async fn update(
+            &self,
+            mut ctx: DiceTransactionUpdater,
+            _early_timings: &mut EarlyCommandTimingBuilder,
+            others_running: bool,
+        ) -> buck2_error::Result<(DiceTransactionUpdater, UserComputationData, SyncOutcome)>
+        {
+            if !others_running {
+                ctx.changed_to(vec![(K, ())])?;
+            }
+            Ok((ctx, Default::default(), SyncOutcome::Incremental))
+        }
+    }
+
+    #[tokio::test]
+    async fn updates_know_whether_others_are_running() -> buck2_error::Result<()> {
+        let concurrency = make_handler().await;
+        let run = |nested| {
+            let command = TestCommand::new().nested_invocation(nested);
+            let concurrency = concurrency.dupe();
+            async move {
+                command
+                    .run(&concurrency, &ChangesWhenAlone, |ctx, _| async move {
+                        ctx.version()
+                    })
+                    .await
+            }
+        };
+
+        let (outer, overlapping, nested) = TestCommand::new()
+            .run(&concurrency, &ChangesWhenAlone, |ctx, _| async move {
+                (ctx.version(), run(false).await, run(true).await)
+            })
+            .await?;
+        assert_eq!(overlapping?, outer);
+        assert_eq!(nested?, outer);
+        assert_ne!(run(false).await?, outer);
+        Ok(())
+    }
+
     /// An updater that injects `K`, and reports a fresh instance on the first call after `armed`
     /// is set.
     struct FreshInstanceWhenArmed {
@@ -7349,6 +7422,7 @@ mod tests {
             &self,
             mut ctx: DiceTransactionUpdater,
             _early_timings: &mut EarlyCommandTimingBuilder,
+            _others_running: bool,
         ) -> buck2_error::Result<(DiceTransactionUpdater, UserComputationData, SyncOutcome)>
         {
             ctx.changed_to(vec![(K, ())])?;
@@ -7619,7 +7693,8 @@ mod tests {
             concurrency
                 .coordinator
                 .acquire_update(command, attempt)
-                .await?,
+                .await?
+                .branch,
             root
         );
         concurrency
@@ -7650,7 +7725,8 @@ mod tests {
             concurrency
                 .coordinator
                 .acquire_update(next, attempt)
-                .await?,
+                .await?
+                .branch,
             fresh
         );
         concurrency.coordinator.release_and_wait(next).await?;

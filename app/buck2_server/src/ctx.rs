@@ -29,6 +29,7 @@ use buck2_build_api::actions::graph_recorder::HasGraphRecorder;
 use buck2_build_api::actions::impls::run_action_knobs::HasRunActionKnobs;
 use buck2_build_api::actions::impls::run_action_knobs::RunActionKnobs;
 use buck2_build_api::actions::impls::run_action_knobs::WriteActionCacheMode;
+use buck2_build_api::actions::volatile::SetVolatileEpoch;
 use buck2_build_api::build::HasCreateUnhashedSymlinkLock;
 use buck2_build_api::build::detailed_aggregated_metrics::dice::HasDetailedAggregatedMetrics;
 use buck2_build_api::build::detailed_aggregated_metrics::dice::SetDetailedAggregatedMetricsEventsHolder;
@@ -931,6 +932,7 @@ impl DiceUpdater for DiceCommandUpdater<'_, '_> {
         &self,
         mut ctx: DiceTransactionUpdater,
         early_timings: &mut EarlyCommandTimingBuilder,
+        others_running: bool,
     ) -> buck2_error::Result<(DiceTransactionUpdater, UserComputationData, SyncOutcome)> {
         let existing_state = ctx.existing_state().await.clone();
         let (cells_and_configs, external_config_selection) = self
@@ -1027,6 +1029,7 @@ impl DiceUpdater for DiceCommandUpdater<'_, '_> {
             .map_or(Vec::new(), |opts| opts.enable_optional_validations.clone());
 
         ctx.set_enabled_optional_validations(optional_validations)?;
+        ctx.set_volatile_epoch(others_running)?;
 
         let profiler_instrumentation_override =
             &self.cmd_ctx.starlark_profiling_manager.configuration;

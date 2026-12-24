@@ -231,6 +231,17 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
     ///     * The output must also be declared as an output of the action
     ///     * The output artifact must be created if the action fails
     ///     * Nothing will be provided if left empty (Which is the default)
+    ///  * `volatile`: whether to run the action again on every command that needs its outputs, even
+    ///    if its inputs are unchanged (default: `false`). Use it for an action that reads something
+    ///    Buck2 does not track, such as the version of a tool installed on the system
+    ///     * Actions that depend on its outputs only run again if those outputs changed
+    ///     * It should be fast, since every such command waits for it. Have it write what the
+    ///       expensive actions depend on, rather than do the work itself
+    ///     * Its result is never served from a cache, nor uploaded to one. Actions that depend on its
+    ///       outputs are cached as usual
+    ///     * It may run remotely, and then reads from the worker. Set `local_only` for an action that
+    ///       is about the machine that Buck2 runs on
+    ///     * Commands that overlap, including a `buck2` command that an action runs, share one run
     ///
     /// When actions execute, they'll do so from the root of the repository. As they execute,
     /// actions have exclusive access to their output directory.
@@ -327,6 +338,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
             StarlarkListOrTuple<'v, StarlarkOutputArtifactView<'v>>,
         >,
         #[starlark(require = named, default = NoneType)] expect_eligible_for_dedupe: NoneOr<bool>,
+        #[starlark(require = named, default = false)] volatile: bool,
         #[starlark(require = named, default = NoneType)] exec_group: NoneOr<
             StarlarkExecutionGroupView<'v>,
         >,
@@ -681,6 +693,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
             meta_internal_extra_params: extra_params,
             expected_eligible_for_dedupe: expect_eligible_for_dedupe.into_option(),
             timeout,
+            volatile,
         };
 
         let expect_eligible_for_dedupe = expect_eligible_for_dedupe.into_option().unwrap_or(false);
