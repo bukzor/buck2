@@ -38,6 +38,9 @@ analysis (which is passed in, or after looking at an anon target). In many ways,
 anon target is the version of `dynamic_output` at analysis time, rather than
 action time.
 
+The two can be used together: the function of a `dynamic_output` can create anon
+targets, and an anon target can use `dynamic_output`.
+
 An anon target inherits the execution platform of the calling target, which
 is part of the hash. If that is too restrictive, pass
 `exec_group` to `anon_target()` to use the platform of one of the calling

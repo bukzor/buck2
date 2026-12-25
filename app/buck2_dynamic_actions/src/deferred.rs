@@ -10,12 +10,15 @@
 
 use std::iter;
 use std::sync::Arc;
+use std::time::Instant;
 
 use buck2_artifact::artifact::artifact_dyn::ArtifactDyn;
 use buck2_artifact::artifact::artifact_type::Artifact;
 use buck2_build_api::actions::artifact::get_artifact_fs::GetArtifactFs;
 use buck2_build_api::analysis::AnalysisKeyActivationData;
+use buck2_build_api::analysis::AnalysisSplitInstants;
 use buck2_build_api::analysis::AnalysisWithExtraData;
+use buck2_build_api::analysis::anon_promises_dyn::RunAnonPromisesAccessorPair;
 use buck2_build_api::analysis::registry::AnalysisRegistry;
 use buck2_build_api::analysis::registry::RecordedAnalysisValues;
 use buck2_build_api::artifact_groups::ArtifactGroup;
@@ -171,8 +174,9 @@ pub fn invoke_dynamic_output_lambda<'v>(
     }
 }
 
-fn execute_lambda_inner<'v>(
+async fn execute_lambda_inner<'v>(
     env: &BuckStarlarkModule<'v>,
+    dice: &mut DiceComputations<'_>,
     eval_provider: StarlarkEvaluatorProvider,
     cancellation: &CancellationContext,
     lambda: OwnedFrozenRef<'_, &'static FrozenDynamicLambdaParams<'static>>,
@@ -182,7 +186,11 @@ fn execute_lambda_inner<'v>(
     input_artifacts_materialized: InputArtifactsMaterialized,
     digest_config: DigestConfig,
     artifact_fs: &ArtifactFs,
-) -> buck2_error::Result<(FinishedStarlarkEvaluation, AnalysisRegistry<'v>)> {
+) -> buck2_error::Result<(
+    FinishedStarlarkEvaluation,
+    AnalysisRegistry<'v>,
+    Option<AnalysisSplitInstants>,
+)> {
     let print = EventDispatcherPrintHandler(get_dispatcher());
     let mut reentrant_eval = eval_provider.make_reentrant_evaluator(env, cancellation.into())?;
     let (ctx, return_value) = reentrant_eval.with_evaluator(|eval| {
@@ -246,7 +254,12 @@ fn execute_lambda_inner<'v>(
         Ok((ctx, return_value))
     })?;
 
-    ctx.assert_no_promises()?;
+    // The anon targets are analyzed here, not built. Analysis never waits for a dynamic lambda,
+    // so this cannot wait for itself.
+    let split_instants = ctx
+        .actions
+        .run_promises(&mut RunAnonPromisesAccessorPair(&mut reentrant_eval, dice))
+        .await?;
 
     let registry = ctx.take_state();
     let providers = ProviderCollection::try_from_value_dynamic_output(return_value)?;
@@ -254,7 +267,7 @@ fn execute_lambda_inner<'v>(
         .analysis_value_storage
         .set_result_value(env.heap().alloc(providers).get())?;
 
-    Ok((reentrant_eval.finish_evaluation(), registry))
+    Ok((reentrant_eval.finish_evaluation(), registry, split_instants))
 }
 
 async fn execute_lambda(
@@ -298,7 +311,8 @@ async fn execute_lambda(
             rule: proto_rule.clone(),
         };
 
-        let now = TimeSpan::start_now();
+        let start = Instant::now();
+        let mut split_instants = None;
 
         let (res, spans) = async_record_root_spans(span_async(start_event, async {
             let mut declared_actions = None;
@@ -309,8 +323,9 @@ async fn execute_lambda(
                     let artifact_fs = dice.get_artifact_fs().await?;
                     let eval_kind = StarlarkEvalKind::DynamicOutput(Arc::new(self_key.dupe()));
                     let eval_provider = StarlarkEvaluatorProvider::new(dice, eval_kind).await?;
-                    let (finished_evaluation, analysis_registry) = execute_lambda_inner(
+                    let (finished_evaluation, analysis_registry, split) = execute_lambda_inner(
                         &env,
+                        dice,
                         eval_provider,
                         cancellation,
                         lambda,
@@ -320,8 +335,10 @@ async fn execute_lambda(
                         input_artifacts_materialized,
                         digest_config,
                         artifact_fs,
-                    )?;
+                    )
+                    .await?;
 
+                    split_instants = split;
                     declared_actions = Some(analysis_registry.num_declared_actions());
                     declared_artifacts = Some(analysis_registry.num_declared_artifacts());
                     let registry_finalizer = analysis_registry.finalize(&env)?;
@@ -351,7 +368,9 @@ async fn execute_lambda(
         }))
         .await;
 
-        (now.end_now(), spans, res)
+        // Anon targets have their own nodes in the critical path, so leave out the wait for them.
+        let end = split_instants.map_or_else(Instant::now, |split| split.pre_promises);
+        (TimeSpan::new_saturating(start, end), spans, res)
     }
 }
 

@@ -171,6 +171,28 @@ def _impl(ctx):
 my_rule = rule(impl = _impl, attrs = {})
 ```
 
+### With anon targets
+
+What the function finds may need work that other targets need too. The function
+can create an [anon target](anon_targets.md) for it, which is then built once
+however many ask for it. Here, `obj` is an `anon_rule` that compiles one file,
+and has an artifact promise named `obj`:
+
+```python
+def _link_impl(actions: AnalysisActions, objs: ArtifactValue, srcs: dict[str, Artifact], out: OutputArtifact):
+    promised = [
+        actions.anon_target(obj, {"src": srcs[name]}).artifact("obj")
+        for name in objs.read_string().splitlines()
+    ]
+    actions.run(["ld", "-o", out, promised], category = "link")
+    return []
+```
+
+The function may also return the result of `.promise.map(...)`, as a rule may.
+
+This does not hide anything from queries: the attributes of an anon target can
+only refer to targets and artifacts that the function was given.
+
 For the details, see
 [`dynamic_output_new`](../../api/build/AnalysisActions/#analysisactionsdynamic_output_new),
 [`dynamic_actions`](../../api/build/#dynamic_actions) and
