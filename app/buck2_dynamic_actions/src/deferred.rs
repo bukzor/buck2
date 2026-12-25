@@ -42,12 +42,13 @@ use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
 use buck2_core::deferred::dynamic::DynamicLambdaResultsKey;
 use buck2_core::deferred::key::DeferredHolderKey;
 use buck2_core::fs::artifact_path_resolver::ArtifactFs;
+use buck2_core::unsafe_send_future::UnsafeSendFuture;
 use buck2_error::BuckErrorOptionContext;
 use buck2_error::buck2_error;
 use buck2_error::internal_error;
+use buck2_events::dispatch::async_record_root_spans;
 use buck2_events::dispatch::get_dispatcher;
-use buck2_events::dispatch::record_root_spans;
-use buck2_events::dispatch::span;
+use buck2_events::dispatch::span_async;
 use buck2_events::dispatch::span_async_simple;
 use buck2_events::span::SpanId;
 use buck2_execute::artifact_value::ArtifactValue;
@@ -68,7 +69,6 @@ use buck2_interpreter::soft_error::Buck2StarlarkSoftErrorHandler;
 use buck2_util::time_span::TimeSpan;
 use dice::CancellationContext;
 use dice::DiceComputations;
-use dice_futures::cancellation::CancellationObserver;
 use dupe::Dupe;
 use futures::FutureExt;
 use smallvec::SmallVec;
@@ -117,11 +117,12 @@ pub enum DynamicLambdaArgs<'v> {
     },
 }
 
+/// Returns the list of providers that the lambda made, or a promise of it.
 pub fn invoke_dynamic_output_lambda<'v>(
     eval: &mut Evaluator<'v, '_, '_>,
     lambda: Value<'v>,
     args: DynamicLambdaArgs<'v>,
-) -> buck2_error::Result<ProviderCollection<'v>> {
+) -> buck2_error::Result<Value<'v>> {
     let pos;
     let named;
     let (pos, named): (&[_], &[(_, _)]) = match &args {
@@ -154,7 +155,7 @@ pub fn invoke_dynamic_output_lambda<'v>(
     };
     let return_value = eval.eval_function(lambda, pos, named)?;
 
-    let provider_collection = match args {
+    match args {
         DynamicLambdaArgs::OldPositional { .. } => {
             if !return_value.is_none() {
                 return Err(buck2_error!(
@@ -163,23 +164,17 @@ pub fn invoke_dynamic_output_lambda<'v>(
                     return_value.to_string_for_type_error()
                 ));
             }
-            ProviderCollection::try_from_value_dynamic_output(Value::new_empty_list())?
+            Ok(Value::new_empty_list())
         }
-        DynamicLambdaArgs::DynamicActionsNamed { .. } => {
-            ProviderCollection::try_from_value_dynamic_output(return_value)?
-        }
-        DynamicLambdaArgs::DynamicActionsBxlNamed { .. } => {
-            ProviderCollection::try_from_value_dynamic_output(return_value)?
-        }
-    };
-
-    Ok(provider_collection)
+        DynamicLambdaArgs::DynamicActionsNamed { .. }
+        | DynamicLambdaArgs::DynamicActionsBxlNamed { .. } => Ok(return_value),
+    }
 }
 
 fn execute_lambda_inner<'v>(
     env: &BuckStarlarkModule<'v>,
     eval_provider: StarlarkEvaluatorProvider,
-    liveness: CancellationObserver,
+    cancellation: &CancellationContext,
     lambda: OwnedFrozenRef<'_, &'static FrozenDynamicLambdaParams<'static>>,
     self_key: &DynamicLambdaResultsKey,
     resolved_dynamic_values: BuckMutMap<DynamicValue, FrozenProviderCollectionValue>,
@@ -189,7 +184,8 @@ fn execute_lambda_inner<'v>(
     artifact_fs: &ArtifactFs,
 ) -> buck2_error::Result<(FinishedStarlarkEvaluation, AnalysisRegistry<'v>)> {
     let print = EventDispatcherPrintHandler(get_dispatcher());
-    eval_provider.with_evaluator(env, liveness.into(), |eval, _| {
+    let mut reentrant_eval = eval_provider.make_reentrant_evaluator(env, cancellation.into())?;
+    let (ctx, return_value) = reentrant_eval.with_evaluator(|eval| {
         let heap = env.heap();
         eval.set_print_handler(&print);
         eval.set_soft_error_handler(&Buck2StarlarkSoftErrorHandler);
@@ -244,20 +240,21 @@ fn execute_lambda_inner<'v>(
             }
         };
 
-        let providers: ProviderCollection =
+        let return_value =
             invoke_dynamic_output_lambda(eval, dynamic_lambda_ctx_data.lambda.lambda(), args)?;
-        let providers = eval.heap().alloc(providers).get();
 
-        ctx.assert_no_promises()?;
+        Ok((ctx, return_value))
+    })?;
 
-        let registry = ctx.take_state();
+    ctx.assert_no_promises()?;
 
-        registry
-            .analysis_value_storage
-            .set_result_value(providers)?;
+    let registry = ctx.take_state();
+    let providers = ProviderCollection::try_from_value_dynamic_output(return_value)?;
+    registry
+        .analysis_value_storage
+        .set_result_value(env.heap().alloc(providers).get())?;
 
-        Ok(registry)
-    })
+    Ok((reentrant_eval.finish_evaluation(), registry))
 }
 
 async fn execute_lambda(
@@ -268,41 +265,30 @@ async fn execute_lambda(
     ensured_artifacts: &BuckMutInsertionMap<&Artifact, &ArtifactValue>,
     input_artifacts_materialized: InputArtifactsMaterialized,
     digest_config: DigestConfig,
-    liveness: CancellationObserver,
+    cancellation: &CancellationContext,
 ) -> (
     TimeSpan,
     SmallVec<[SpanId; 1]>,
     buck2_error::Result<RecordedAnalysisValues>,
 ) {
     if let BaseDeferredKey::BxlLabel(key) = self_key.owner().dupe() {
-        let res = eval_bxl_for_dynamic_output(
-            &key,
-            self_key,
-            lambda,
-            dice,
-            input_artifacts_materialized,
-            ensured_artifacts,
-            resolved_dynamic_values,
-            digest_config,
-            liveness,
-        )
-        .await;
+        let res = cancellation
+            .with_structured_cancellation(|liveness| {
+                eval_bxl_for_dynamic_output(
+                    &key,
+                    self_key,
+                    lambda,
+                    dice,
+                    input_artifacts_materialized,
+                    ensured_artifacts,
+                    resolved_dynamic_values,
+                    digest_config,
+                    liveness,
+                )
+            })
+            .await;
         (TimeSpan::empty_now(), SmallVec::new(), res)
     } else {
-        let r = async {
-            let artifact_fs = dice.get_artifact_fs().await?;
-            let eval_kind = StarlarkEvalKind::DynamicOutput(Arc::new(self_key.dupe()));
-            let eval_provider = StarlarkEvaluatorProvider::new(dice, eval_kind).await?;
-            buck2_error::Ok((artifact_fs, eval_provider))
-        }
-        .await;
-        let (artifact_fs, eval_provider) = match r {
-            Ok(x) => x,
-            Err(e) => {
-                return (TimeSpan::empty_now(), SmallVec::new(), Err(e));
-            }
-        };
-
         let proto_rule = "dynamic_lambda".to_owned();
 
         let start_event = buck2_data::AnalysisStart {
@@ -314,16 +300,19 @@ async fn execute_lambda(
 
         let now = TimeSpan::start_now();
 
-        let (res, spans) = record_root_spans(|| {
-            span(start_event, || {
-                let mut declared_actions = None;
-                let mut declared_artifacts = None;
+        let (res, spans) = async_record_root_spans(span_async(start_event, async {
+            let mut declared_actions = None;
+            let mut declared_artifacts = None;
 
-                let output: buck2_error::Result<_> = BuckStarlarkModule::with_profiling(|env| {
+            let output = {
+                let fut = BuckStarlarkModule::with_profiling_async(async |env| {
+                    let artifact_fs = dice.get_artifact_fs().await?;
+                    let eval_kind = StarlarkEvalKind::DynamicOutput(Arc::new(self_key.dupe()));
+                    let eval_provider = StarlarkEvaluatorProvider::new(dice, eval_kind).await?;
                     let (finished_evaluation, analysis_registry) = execute_lambda_inner(
                         &env,
                         eval_provider,
-                        liveness,
+                        cancellation,
                         lambda,
                         &self_key,
                         resolved_dynamic_values,
@@ -340,24 +329,27 @@ async fn execute_lambda(
                     let finalized = registry_finalizer(&frozen_env)?;
                     Ok((token, finalized))
                 });
+                // SAFETY: The future creates the module, and so owns all the values on its heap.
+                unsafe { UnsafeSendFuture::new_encapsulates_starlark(fut) }.await
+            };
 
-                let error = output.as_ref().err().map(|e| format!("{e:#}"));
+            let error = output.as_ref().err().map(|e| format!("{e:#}"));
 
-                (
-                    output,
-                    buck2_data::AnalysisEnd {
-                        target: Some(buck2_data::analysis_end::Target::DynamicLambda(
-                            self_key.owner().to_proto().into(),
-                        )),
-                        rule: proto_rule,
-                        profile: None,
-                        declared_actions,
-                        declared_artifacts,
-                        error,
-                    },
-                )
-            })
-        });
+            (
+                output,
+                buck2_data::AnalysisEnd {
+                    target: Some(buck2_data::analysis_end::Target::DynamicLambda(
+                        self_key.owner().to_proto().into(),
+                    )),
+                    rule: proto_rule,
+                    profile: None,
+                    declared_actions,
+                    declared_artifacts,
+                    error,
+                },
+            )
+        }))
+        .await;
 
         (now.end_now(), spans, res)
     }
@@ -410,21 +402,18 @@ pub async fn prepare_and_execute_lambda(
             // The lambda reads the materialized inputs while it runs.
             let _inputs_lease = inputs_lease;
             waiting_data.start_waiting_category_now(WaitingCategory::Unknown);
-            let (time_span, spans, res) = cancellation
-                .with_structured_cancellation(|observer| {
-                    execute_lambda(
-                        lambda,
-                        ctx,
-                        self_holder_key,
-                        resolved_dynamic_values,
-                        &ensured_artifacts,
-                        input_artifacts_materialized,
-                        ctx.global_data().get_digest_config(),
-                        observer,
-                    )
-                    .boxed()
-                })
-                .await;
+            let (time_span, spans, res) = execute_lambda(
+                lambda,
+                ctx,
+                self_holder_key,
+                resolved_dynamic_values,
+                &ensured_artifacts,
+                input_artifacts_materialized,
+                ctx.global_data().get_digest_config(),
+                cancellation,
+            )
+            .boxed()
+            .await;
             ctx.store_evaluation_data(AnalysisKeyActivationData {
                 time_span,
                 spans,

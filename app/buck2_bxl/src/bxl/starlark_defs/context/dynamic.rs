@@ -16,6 +16,7 @@ use buck2_build_api::actions::artifact::get_artifact_fs::GetArtifactFs;
 use buck2_build_api::analysis::registry::RecordedAnalysisValues;
 use buck2_build_api::dynamic_value::DynamicValue;
 use buck2_build_api::interpreter::rule_defs::provider::collection::FrozenProviderCollectionValue;
+use buck2_build_api::interpreter::rule_defs::provider::collection::ProviderCollection;
 use buck2_common::events::HasEvents;
 use buck2_common::scope::scope_and_collect_with_dice;
 use buck2_core::deferred::base_deferred_key::BaseDeferredKeyBxl;
@@ -230,11 +231,12 @@ impl BxlDynamicOutputEvaluator<'_> {
                         }
                     };
 
-                    invoke_dynamic_output_lambda(
+                    let return_value = invoke_dynamic_output_lambda(
                         eval,
                         dynamic_lambda_ctx_data.lambda.lambda(),
                         args,
                     )?;
+                    ProviderCollection::try_from_value_dynamic_output(return_value)?;
 
                     ctx.take_state_dynamic()
                 })?
