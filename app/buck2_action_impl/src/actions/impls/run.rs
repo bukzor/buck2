@@ -327,6 +327,7 @@ pub(crate) struct UnregisteredRunAction {
     pub(crate) meta_internal_extra_params: Arc<MetaInternalExtraParams>,
     pub(crate) expected_eligible_for_dedupe: Option<bool>,
     pub(crate) timeout: Option<Duration>,
+    pub(crate) volatile: bool,
 }
 
 impl UnregisteredAction for UnregisteredRunAction {
@@ -1148,7 +1149,7 @@ impl RunAction {
             .check_local_dep_file_cache_for_identical_action(ctx, self.outputs.as_slice())
             .await?;
         // We can avoid preparing the action for a local cache hit as long as we're not forcing certain digests to cache-miss.
-        let forced_misses = induced_cache_misses_configured();
+        let forced_misses = self.inner.volatile || induced_cache_misses_configured();
         if !forced_misses && let Some((outputs, mut metadata)) = identical_action {
             metadata.timing.prepare_command = Some(prepare_command);
             return Ok(ExecuteResult::LocalDepFileHit(outputs, metadata));
@@ -1157,7 +1158,8 @@ impl RunAction {
         let req =
             self.command_execution_request(ctx, prepared_run_action, host_sharing_requirements)?;
         let prepared_action = ctx.prepare_action(&req, true)?;
-        let induced_cache_miss = is_induced_cache_miss(&prepared_action.action_and_blobs.action);
+        let induced_cache_miss =
+            self.inner.volatile || is_induced_cache_miss(&prepared_action.action_and_blobs.action);
         let req = req.with_induced_cache_miss(induced_cache_miss);
         if !induced_cache_miss && let Some((outputs, metadata)) = identical_action {
             return Ok(ExecuteResult::LocalDepFileHit(outputs, metadata));
@@ -1344,6 +1346,7 @@ impl RunAction {
             .with_local_environment_inheritance(EnvironmentInheritance::local_command_exclusions())
             .with_force_full_hybrid_if_capable(self.inner.force_full_hybrid_if_capable)
             .with_unique_input_inodes(self.inner.unique_input_inodes)
+            .with_do_not_cache(self.inner.volatile)
             .with_remote_execution_dependencies(self.inner.remote_execution_dependencies.to_vec())
             .with_re_gang_workers(self.inner.re_gang_workers.to_vec())
             .with_remote_execution_custom_image(
@@ -1598,6 +1601,10 @@ impl Action for RunAction {
         self.inner.expected_eligible_for_dedupe
     }
 
+    fn is_volatile(&self) -> bool {
+        self.inner.volatile
+    }
+
     fn aquery_attributes(
         &self,
         fs: &ExecutorFs,
@@ -1625,6 +1632,7 @@ impl Action for RunAction {
                 Some(x) => x.to_string(),
             },
             "allow_dep_file_cache_upload".to_owned() => self.inner.allow_dep_file_cache_upload.to_string(),
+            "volatile".to_owned() => self.inner.volatile.to_string(),
         })
     }
 
@@ -1762,8 +1770,9 @@ impl Action for RunAction {
             .inner
             .allow_cache_upload
             .unwrap_or_else(|| ctx.run_action_knobs().default_allow_cache_upload);
-        let supports_remote_dep_files =
-            self.inner.allow_dep_file_cache_upload && dep_file_bundle.has_dep_files();
+        let supports_remote_dep_files = !self.inner.volatile
+            && self.inner.allow_dep_file_cache_upload
+            && dep_file_bundle.has_dep_files();
         let incremental_kind = match (
             self.inner.no_outputs_cleanup,
             self.inner.incremental_remote_outputs,
@@ -1774,7 +1783,8 @@ impl Action for RunAction {
             (false, false) => buck2_data::IncrementalKind::NonIncremental,
         };
 
-        let allow_cache_upload = allow_cache_upload || force_cache_upload()?;
+        let allow_cache_upload =
+            !self.inner.volatile && (allow_cache_upload || force_cache_upload()?);
         // If there is a dep file entry AND if dep file cache upload is enabled, upload it
         if result.was_success()
             && !result.was_served_by_remote_dep_file_cache()

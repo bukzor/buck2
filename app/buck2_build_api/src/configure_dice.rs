@@ -44,6 +44,7 @@ use pagable::storage::OverlapListLoads;
 use starlark::pagable::DeferredFieldReadsEnabled;
 
 use crate::actions::execute::dice_data::SetInvalidationTrackingConfig;
+use crate::actions::volatile::InitVolatileEpoch;
 use crate::artifact_groups::ProjectionFingerprintsEnabled;
 use crate::build::detailed_aggregated_metrics::dice::SetDetailedAggregatedMetricsHandle;
 use crate::build::detailed_aggregated_metrics::events::DetailedAggregatedMetricsHandle;
@@ -247,6 +248,7 @@ pub fn configure_dice_data_for_buck(
         None => false,
     };
     data.set_invalidation_tracking_config(invalidation_tracking_enabled);
+    data.init_volatile_epoch();
 
     // Empty handle; a command enables the tracker lazily if it needs one.
     data.set_detailed_aggregated_metrics_handle(DetailedAggregatedMetricsHandle::new());

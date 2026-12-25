@@ -244,7 +244,7 @@ impl CommandExecutor {
                 input_digest,
                 request.timeout(),
                 platform,
-                false,
+                request.do_not_cache(),
                 digest_config,
                 self.0.options.output_paths_behavior,
                 network_access,
