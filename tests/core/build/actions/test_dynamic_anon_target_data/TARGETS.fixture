@@ -1,0 +1,18 @@
+[link(
+    name = how,
+    how = how,
+) for how in ["artifact", "map", "nested_map", "old", "unused"]]
+
+[link(
+    name = how + "_fails",
+    how = how,
+    wanted = "one bad two",
+) for how in ["artifact", "map", "nested_map", "old", "unused"]]
+
+[link(
+    name = how + "_slow",
+    how = how,
+    wanted = "slow",
+) for how in ["artifact", "map", "old"]]
+
+cycle(name = "cycle")
